@@ -6,15 +6,16 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/mpasternak/dspace-mcp-write/releases/latest/download/dspace-mcp-write.mcpb)
-[![Install in Cursor](https://img.shields.io/badge/Install_in-Cursor-000000?style=for-the-badge&logo=cursor&logoColor=white)](https://cursor.com/en/install-mcp?name=dspace-mcp-write&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJkc3BhY2UtbWNwLXdyaXRlIl0sImVudiI6eyJEU1BBQ0VfQkFTRV9VUkwiOiIiLCJEU1BBQ0VfVVNFUk5BTUUiOiIiLCJEU1BBQ0VfUEFTU1dPUkQiOiIifX0=)
-[![Install in VS Code](https://img.shields.io/badge/Install_in-VS_Code-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22dspace-mcp-write%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22dspace-mcp-write%22%5D%2C%22env%22%3A%7B%22DSPACE_BASE_URL%22%3A%22%22%2C%22DSPACE_USERNAME%22%3A%22%22%2C%22DSPACE_PASSWORD%22%3A%22%22%7D%7D)
+[![Install in Cursor](https://img.shields.io/badge/Install_in-Cursor-000000?style=for-the-badge&logo=cursor&logoColor=white)](https://cursor.com/en/install-mcp?name=dspace-mcp-write&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJkc3BhY2UtbWNwLXdyaXRlIl0sImVudiI6eyJEU1BBQ0VfQkFTRV9VUkwiOiIiLCJEU1BBQ0VfQVBJX1RPS0VOIjoiIn19)
+[![Install in VS Code](https://img.shields.io/badge/Install_in-VS_Code-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22dspace-mcp-write%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22dspace-mcp-write%22%5D%2C%22env%22%3A%7B%22DSPACE_BASE_URL%22%3A%22%22%2C%22DSPACE_API_TOKEN%22%3A%22%22%7D%7D)
 
 > **This server changes your repository.** One click installs it, but it acts
-> with the rights of the technical account you give it. The installer asks for
-> the base URL, an EPerson e-mail and a password; the Cursor and VS Code links
-> carry those keys empty, to be filled in locally rather than pasted into a URL.
-> Set `DSPACE_WRITE_COLLECTIONS` to an allow-list of collection UUIDs unless you
-> really mean "may write anywhere this account can reach".
+> with the rights of the account you give it. The installer asks for the base
+> URL and a **Personal Access Token** (or an EPerson e-mail + password instead);
+> the Cursor and VS Code links carry those keys empty, to be filled in locally
+> rather than pasted into a URL. Set `DSPACE_WRITE_COLLECTIONS` to an allow-list
+> of collection UUIDs unless you really mean "may write anywhere this account
+> can reach".
 
 An authenticated, **write-capable** [MCP](https://modelcontextprotocol.io/)
 server for [DSpace](https://dspace.org/) 7+ repositories. It lets an AI
@@ -41,12 +42,17 @@ DSpace account and **can modify your repository**. Be deliberate about it:
   before acting — but it is set by the same model that calls the tool, and this
   server also ingests untrusted repository content (PDF text), a classic
   prompt-injection vector. Do not treat `confirm` as a wall.
-- **The real trust boundary is DSpace itself:** the permissions of the technical
-  account you configure, plus your MCP host's approval of each tool call.
-- **Recommended setup:** use a **narrowly-permissioned** technical account (submit
-  rights only on the collections you intend, not an admin), and set
-  **`DSPACE_WRITE_COLLECTIONS`** to the specific collections you want writable.
-  With that, the blast radius is bounded by DSpace, not by the model's goodwill.
+- **The real trust boundary is DSpace itself:** the permissions of the account
+  you configure, plus your MCP host's approval of each tool call.
+- **Recommended setup:** authenticate with a **Personal Access Token** created
+  on a dedicated, **narrowly-permissioned** account (submit rights only on the
+  collections you intend, not an admin), and set **`DSPACE_WRITE_COLLECTIONS`**
+  to the specific collections you want writable. With that, the blast radius is
+  bounded by DSpace, not by the model's goodwill.
+- **Tokens are revocable credentials.** A personal token lives longer than a
+  login JWT, so treat it like a key: keep it out of shell history (env var or
+  `DSPACE_API_TOKEN_FILE`), and revoke it on the profile page (generating a new
+  one revokes the old) whenever it may have leaked.
 
 Deposits are **draft-first**: creating an item and uploading a file leave it as a
 *workspace* draft. Nothing becomes public until the separate, explicit
@@ -54,7 +60,16 @@ Deposits are **draft-first**: creating an item and uploading a file leave it as 
 
 ## Install
 
-With [uv](https://docs.astral.sh/uv/):
+With [uv](https://docs.astral.sh/uv/), authenticating with a Personal Access
+Token:
+
+```bash
+uvx dspace-mcp-write --base-url https://demo.dspace.org/server \
+  --api-token '••••••'
+```
+
+Or with password login (fallback for instances without the profile-page token
+feature):
 
 ```bash
 uvx dspace-mcp-write --base-url https://demo.dspace.org/server \
@@ -67,9 +82,34 @@ Or with pip:
 pip install dspace-mcp-write
 ```
 
-Credentials are **required** — running this server *is* the opt-in to writing.
-Prefer environment variables over command-line flags so secrets don't land in
-your shell history or process list (see Configuration).
+Credentials are **required** (a token, or a username/password pair) — running
+this server *is* the opt-in to writing. Prefer environment variables (or a
+token file) over command-line flags so secrets don't land in your shell history
+or process list (see Configuration).
+
+## Authentication
+
+Two modes, selected by configuration:
+
+- **Token mode (preferred).** `DSPACE_API_TOKEN` carries a long-lived
+  **Personal Access Token** generated on your account profile page (DSpace-CRIS
+  instances: *Profile → "Access Token" / "Personal Access Token"*). The server
+  sends it as `Authorization: Bearer …` on every request and verifies it once at
+  startup against `/api/authn/status`, logging the EPerson it acts as. The token
+  never expires like a session JWT and can be revoked from the profile page at
+  any time; generating a new one revokes the old.
+- **Password mode (fallback).** `DSPACE_USERNAME` + `DSPACE_PASSWORD` perform
+  the classic CSRF + `POST /api/authn/login` handshake; the session JWT is kept
+  fresh automatically. Behaviour identical to v0.1.x.
+
+Rules:
+
+- A configured token **takes precedence** over username/password; leftovers are
+  ignored (the server notes this on startup) rather than rejected.
+- If neither is configured, the server refuses to start.
+- A 401 in token mode is reported as "token invalid/expired/revoked — generate
+  a new one in your profile page" and is *not* retried: a static token cannot
+  refresh. In password mode, 401 triggers the usual re-login + retry.
 
 ## Configure your MCP client
 
@@ -78,8 +118,7 @@ your shell history or process list (see Configuration).
 ```bash
 claude mcp add dspace-write \
   --env DSPACE_BASE_URL=https://demo.dspace.org/server \
-  --env DSPACE_USERNAME=you@example.org \
-  --env DSPACE_PASSWORD=secret \
+  --env DSPACE_API_TOKEN=<your-personal-access-token> \
   --env DSPACE_WRITE_COLLECTIONS=<collection-uuid>,<collection-uuid> \
   -- uvx dspace-mcp-write
 ```
@@ -94,14 +133,16 @@ claude mcp add dspace-write \
       "args": ["dspace-mcp-write"],
       "env": {
         "DSPACE_BASE_URL": "https://demo.dspace.org/server",
-        "DSPACE_USERNAME": "you@example.org",
-        "DSPACE_PASSWORD": "secret",
+        "DSPACE_API_TOKEN": "<your-personal-access-token>",
         "DSPACE_WRITE_COLLECTIONS": "<collection-uuid>"
       }
     }
   }
 }
 ```
+
+Password mode works the same way — use `DSPACE_USERNAME`/`DSPACE_PASSWORD`
+instead of the token.
 
 ## Tools
 
@@ -136,30 +177,34 @@ read.
 | Variable | Default | Meaning |
 |---|---|---|
 | `DSPACE_BASE_URL` | *(required)* | REST API root, e.g. `https://demo.dspace.org/server` |
-| `DSPACE_USERNAME` | *(required)* | technical account e-mail |
-| `DSPACE_PASSWORD` | *(required)* | account password |
+| `DSPACE_API_TOKEN` | *(empty)* | Personal Access Token from your DSpace profile page — enables token mode, takes precedence |
+| `DSPACE_API_TOKEN_FILE` | *(empty)* | read the token from this file instead (mutually exclusive with `DSPACE_API_TOKEN`) |
+| `DSPACE_USERNAME` | *(empty)* | technical account e-mail — required together with `DSPACE_PASSWORD` when no token is set |
+| `DSPACE_PASSWORD` | *(empty)* | account password — used only in password mode |
 | `DSPACE_WRITE_COLLECTIONS` | *(empty = all)* | comma-separated collection UUIDs the server may deposit into / attach files to |
 | `DSPACE_UPLOAD_MAX_MB` | `100` | refuse to upload files larger than this |
 | `DSPACE_TIMEOUT` | `15` | seconds per HTTP request |
 | `DSPACE_MAX_RESULTS` | `50` | ceiling on records the read tools return |
 
-Every variable has a matching flag (`--base-url`, `--username`, `--password`,
-`--write-collections`, `--upload-max-mb`, …). `DSPACE_WRITE_COLLECTIONS` bounds
-deposits and file uploads; it does **not** restrict `create_collection` /
-`create_community`, which have no target collection — rely on the account's
-permissions for those.
+Every variable has a matching flag (`--base-url`, `--api-token`,
+`--api-token-file`, `--username`, `--password`, `--write-collections`,
+`--upload-max-mb`, …). `DSPACE_WRITE_COLLECTIONS` bounds deposits and file
+uploads; it does **not** restrict `create_collection` / `create_community`,
+which have no target collection — rely on the account's permissions for those.
 
 ## How it talks to DSpace
 
 DSpace 7+ writes go over an authenticated REST surface: a CSRF handshake
-(`GET /api/security/csrf`), a JWT login (`POST /api/authn/login`), and a
-submission flow (`/api/submission/workspaceitems` → JSON-Patch metadata →
-multipart file upload → `/api/workflow/workflowitems`). This server manages the
-rotating CSRF token and the JWT for you, scopes those credentials strictly to
-your DSpace host (never leaking them to redirect targets such as S3/CDN), and
-discovers each collection's submission form at runtime rather than assuming a
-fixed field layout. The design and its rationale — including the API quirks
-verified against a live instance — live in `docs/superpowers/specs/`.
+(`GET /api/security/csrf`) and a JWT login (`POST /api/authn/login`), or — in
+token mode — the profile-page Personal Access Token sent directly as
+`Authorization: Bearer …`; either way followed by the submission flow
+(`/api/submission/workspaceitems` → JSON-Patch metadata → multipart file upload
+→ `/api/workflow/workflowitems`). This server manages the rotating CSRF token
+and the session JWT for you, scopes those credentials strictly to your DSpace
+host (never leaking them to redirect targets such as S3/CDN), and discovers
+each collection's submission form at runtime rather than assuming a fixed field
+layout. The design and its rationale — including the API quirks verified
+against a live instance — live in `docs/superpowers/specs/`.
 
 ## Development
 
@@ -170,8 +215,10 @@ uv sync --dev
 uv run pytest              # unit tests, offline (respx)
 uv run ruff check .
 
-# Live contract tests hit a real DSpace and need a real account.
-# demo.dspace.org has a public demo admin account:
+# Live contract tests hit a real DSpace and need real credentials.
+# Either a DSpace-CRIS Personal Access Token:
+export DSPACE_TEST_TOKEN='<personal-access-token>'
+# … or the classic password route; demo.dspace.org has a public demo admin:
 export DSPACE_TEST_USER='dspacedemo+admin@gmail.com'
 export DSPACE_TEST_PASSWORD='dspace'
 uv run pytest -m live

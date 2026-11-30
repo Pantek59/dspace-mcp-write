@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +18,8 @@ _CONFIG_ENV_VARS = (
     "DSPACE_BASE_URL",
     "DSPACE_USERNAME",
     "DSPACE_PASSWORD",
+    "DSPACE_API_TOKEN",
+    "DSPACE_API_TOKEN_FILE",
     "DSPACE_WRITE_COLLECTIONS",
     "DSPACE_UPLOAD_MAX_MB",
     "DSPACE_TIMEOUT",
@@ -86,6 +89,99 @@ def test_blank_username_raises() -> None:
 def test_blank_password_raises() -> None:
     with pytest.raises(ValueError, match="DSPACE_PASSWORD"):
         config_from_env(_base_env(DSPACE_PASSWORD=""))
+
+
+# --- Personal Access Token (DSpace-CRIS) ------------------------------------
+
+
+def test_token_env_alone_is_valid() -> None:
+    env = _base_env()
+    del env["DSPACE_USERNAME"]
+    del env["DSPACE_PASSWORD"]
+    env["DSPACE_API_TOKEN"] = "tok"
+    cfg = config_from_env(env)
+    assert cfg.auth_mode == "token"
+    assert cfg.api_token == "tok"
+    assert cfg.username is None
+    assert cfg.password is None
+
+
+def test_token_takes_precedence_over_account() -> None:
+    # Both credential sets configured: the token wins; the pair is accepted
+    # (MCP-client env blocks often carry it) and ignored, not an error.
+    cfg = config_from_env(_base_env(DSPACE_API_TOKEN="tok"))
+    assert cfg.auth_mode == "token"
+    assert cfg.username == "tech@example.org"
+    assert cfg.password == "secret"
+
+
+def test_token_with_half_account_is_valid() -> None:
+    # A half-configured account next to a token is tolerated (ignored).
+    env = _base_env()
+    del env["DSPACE_PASSWORD"]
+    env["DSPACE_API_TOKEN"] = "tok"
+    assert config_from_env(env).auth_mode == "token"
+
+
+def test_blank_token_is_unset() -> None:
+    # MCPB installers emit empty strings for unfilled optional fields.
+    env = _base_env()
+    del env["DSPACE_USERNAME"]
+    del env["DSPACE_PASSWORD"]
+    env["DSPACE_API_TOKEN"] = "   "
+    with pytest.raises(ValueError, match="DSPACE_API_TOKEN"):
+        config_from_env(env)
+
+
+def test_bearer_prefix_is_stripped() -> None:
+    # A token pasted straight from a working curl often carries the scheme.
+    env = _base_env(DSPACE_API_TOKEN="Bearer tok")
+    assert config_from_env(env).api_token == "tok"
+    env = _base_env(DSPACE_API_TOKEN="bearer\ttok")
+    assert config_from_env(env).api_token == "tok"
+    # A bare token passes through untouched.
+    assert config_from_env(_base_env(DSPACE_API_TOKEN="tok")).api_token == "tok"
+
+
+def test_no_credentials_message_names_both_options() -> None:
+    env = _base_env()
+    del env["DSPACE_USERNAME"]
+    del env["DSPACE_PASSWORD"]
+    with pytest.raises(ValueError, match="DSPACE_API_TOKEN"):
+        config_from_env(env)
+
+
+def test_token_file_happy_path(tmp_path: Path) -> None:
+    token_file = tmp_path / "dspace.token"
+    token_file.write_text("Bearer filetok\n", encoding="utf-8")
+    env = _base_env(DSPACE_API_TOKEN_FILE=str(token_file))
+    del env["DSPACE_USERNAME"]
+    del env["DSPACE_PASSWORD"]
+    cfg = config_from_env(env)
+    assert cfg.auth_mode == "token"
+    assert cfg.api_token == "filetok"
+
+
+def test_token_file_missing_raises(tmp_path: Path) -> None:
+    env = _base_env(DSPACE_API_TOKEN_FILE=str(tmp_path / "nope.token"))
+    with pytest.raises(ValueError, match="Could not read the DSpace API token file"):
+        config_from_env(env)
+
+
+def test_token_file_empty_raises(tmp_path: Path) -> None:
+    token_file = tmp_path / "empty.token"
+    token_file.write_text("  \n", encoding="utf-8")
+    env = _base_env(DSPACE_API_TOKEN_FILE=str(token_file))
+    with pytest.raises(ValueError, match="is empty"):
+        config_from_env(env)
+
+
+def test_token_value_and_file_conflict_raises(tmp_path: Path) -> None:
+    token_file = tmp_path / "t.token"
+    token_file.write_text("tok", encoding="utf-8")
+    env = _base_env(DSPACE_API_TOKEN="tok", DSPACE_API_TOKEN_FILE=str(token_file))
+    with pytest.raises(ValueError, match="not both"):
+        config_from_env(env)
 
 
 # --- whitelist CSV parsing -------------------------------------------------
@@ -239,5 +335,82 @@ def test_parse_args_non_positive_upload_raises(
                 "secret",
                 "--upload-max-mb",
                 "-3",
+            ]
+        )
+
+
+# --- parse_args: API token flags ---------------------------------------------
+
+
+def test_parse_args_api_token_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in _CONFIG_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    cfg = parse_args(
+        [
+            "--base-url",
+            "https://dspace.example.org/server",
+            "--api-token",
+            "tok",
+        ]
+    )
+    assert cfg.auth_mode == "token"
+    assert cfg.api_token == "tok"
+    assert cfg.username is None
+    assert cfg.password is None
+
+
+def test_parse_args_api_token_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in _CONFIG_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DSPACE_BASE_URL", "https://dspace.example.org/server")
+    monkeypatch.setenv("DSPACE_API_TOKEN", "Bearer envtok")
+    cfg = parse_args([])
+    assert cfg.auth_mode == "token"
+    assert cfg.api_token == "envtok"
+
+
+def test_parse_args_api_token_file_flag(tmp_path: Path) -> None:
+    token_file = tmp_path / "t.token"
+    token_file.write_text("filetok\n", encoding="utf-8")
+    cfg = parse_args(
+        [
+            "--base-url",
+            "https://dspace.example.org/server",
+            "--api-token-file",
+            str(token_file),
+        ]
+    )
+    assert cfg.auth_mode == "token"
+    assert cfg.api_token == "filetok"
+
+
+def test_parse_args_token_conflict_raises(tmp_path: Path) -> None:
+    token_file = tmp_path / "t.token"
+    token_file.write_text("tok", encoding="utf-8")
+    with pytest.raises(ValueError, match="not both"):
+        parse_args(
+            [
+                "--base-url",
+                "https://dspace.example.org/server",
+                "--api-token",
+                "tok",
+                "--api-token-file",
+                str(token_file),
+            ]
+        )
+
+
+def test_parse_args_blank_api_token_is_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in _CONFIG_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    # A blank CLI token means "unset": the run then fails with the combined
+    # credentials error, not with a one-space password.
+    with pytest.raises(ValueError, match="DSPACE_API_TOKEN"):
+        parse_args(
+            [
+                "--base-url",
+                "https://dspace.example.org/server",
+                "--api-token",
+                "   ",
             ]
         )

@@ -12,9 +12,11 @@ from dspace_mcp.client import DSpaceError
 
 from conftest import API, BASE_URL, make_config
 from dspace_mcp_write.auth import (
+    AUTH_SCHEME,
     CSRF_COOKIE,
     CSRF_HEADER,
     CSRF_REQUEST_HEADER,
+    bearer_header,
     same_origin,
 )
 from dspace_mcp_write.client import WriteClient
@@ -28,6 +30,15 @@ async def make_client(**overrides):
         yield WriteClient(config, http)
 
 
+def _status_payload(uuid: str = "uuid-1") -> dict:
+    """A minimal ``/authn/status`` body for an authenticated EPerson."""
+    return {
+        "okay": True,
+        "authenticated": True,
+        "_embedded": {"eperson": {"uuid": uuid, "email": "tech@example.org"}},
+    }
+
+
 # --- header/cookie names are exactly the DSpace ones ------------------------
 
 
@@ -35,6 +46,11 @@ def test_csrf_header_and_cookie_names():
     assert CSRF_HEADER == "DSPACE-XSRF-TOKEN"
     assert CSRF_COOKIE == "DSPACE-XSRF-COOKIE"
     assert CSRF_REQUEST_HEADER == "X-XSRF-TOKEN"
+
+
+def test_bearer_header_format():
+    assert AUTH_SCHEME == "Bearer"
+    assert bearer_header("tok") == "Bearer tok"
 
 
 # --- full handshake ---------------------------------------------------------
@@ -113,6 +129,99 @@ async def test_login_rejects_bad_credentials():
                 await client.login()
         assert "Login failed" in str(excinfo.value)
         assert client._jwt is None
+
+
+# --- token mode: verify_token / client.login() ------------------------------
+
+
+async def test_token_mode_attaches_credential_from_init():
+    # No handshake at all: the static token is ready before the first request.
+    async with make_client(api_token="TOK") as client:
+        assert client._jwt == "Bearer TOK"
+        assert client.config.auth_mode == "token"
+
+
+async def test_token_mode_verify_captures_csrf_and_eperson():
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+            login_route = router.post(f"{API}/authn/login").mock(
+                return_value=httpx.Response(
+                    200, headers={"Authorization": "Bearer SHOULDX"}
+                )
+            )
+            status_route = router.get(f"{API}/authn/status").mock(
+                return_value=httpx.Response(
+                    200,
+                    headers={CSRF_HEADER: "csrf-token-mode"},
+                    json=_status_payload(),
+                )
+            )
+            await client.login()
+            await client.login()  # idempotent: second call must not re-verify
+
+        assert client._jwt == "Bearer TOK"  # static credential, untouched
+        assert client.eperson_uuid == "uuid-1"
+        assert client._csrf == "csrf-token-mode"
+        # The verification GET carried the token as a correct Bearer header…
+        request = status_route.calls.last.request
+        assert request.headers["Authorization"] == "Bearer TOK"
+        # …and no login POST was ever sent.
+        assert login_route.call_count == 0
+        assert status_route.call_count == 1
+
+
+async def test_token_mode_rejects_invalid_token():
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+            router.get(f"{API}/authn/status").mock(
+                return_value=httpx.Response(401)
+            )
+            with pytest.raises(DSpaceError) as excinfo:
+                await client.login()
+        assert excinfo.value.status == 401
+        assert "Personal Access Token" in str(excinfo.value)
+        assert "profile page" in str(excinfo.value)
+        assert client.eperson_uuid is None
+
+
+async def test_token_mode_rejects_anonymous_status_body():
+    # A 200 with authenticated:false is DSpace's polite "not logged in" —
+    # e.g. the instance ignored the credential. Treat it like a refusal.
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+            router.get(f"{API}/authn/status").mock(
+                return_value=httpx.Response(200, json={"authenticated": False})
+            )
+            with pytest.raises(DSpaceError) as excinfo:
+                await client.login()
+        assert "Personal Access Token" in str(excinfo.value)
+
+
+async def test_token_mode_rejects_unparsable_status_body():
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+            router.get(f"{API}/authn/status").mock(
+                return_value=httpx.Response(200, text="not json")
+            )
+            with pytest.raises(DSpaceError) as excinfo:
+                await client.login()
+        assert "unparsable" in str(excinfo.value)
+
+
+async def test_token_mode_survives_status_404_fallback_absence():
+    # (Regression safety net for the fallback expectation: verify_token uses
+    # /authn/status directly — DSpace 7.0-7.4 emits the CSRF header there too,
+    # which the response hook still captures.)
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+            status_route = router.get(f"{API}/authn/status").mock(
+                return_value=httpx.Response(
+                    200, headers={CSRF_HEADER: "c"}, json=_status_payload()
+                )
+            )
+            await client.login()
+        assert status_route.called
+        assert client._csrf == "c"
 
 
 # --- origin-scoped request hook (inject) ------------------------------------

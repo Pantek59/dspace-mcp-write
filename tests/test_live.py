@@ -1,10 +1,12 @@
 """Live round-trip against demo.dspace.org (deselected by default).
 
 Runs only with ``-m live`` and real credentials in the environment:
-``DSPACE_TEST_USER`` / ``DSPACE_TEST_PASSWORD``. The demo instance is a public,
-periodically-reset sandbox, so assertions are loose (existence, not counts) and
-every draft is discarded in a ``finally`` — the draft id is surfaced even on
-partial failure so cleanup always has something to delete.
+``DSPACE_TEST_TOKEN`` (DSpace-CRIS Personal Access Token) or
+``DSPACE_TEST_USER`` / ``DSPACE_TEST_PASSWORD`` for password login. The demo
+instance is a public, periodically-reset sandbox, so assertions are loose
+(existence, not counts) and every draft is discarded in a ``finally`` — the
+draft id is surfaced even on partial failure so cleanup always has something
+to delete.
 """
 
 from __future__ import annotations
@@ -26,10 +28,16 @@ FIXTURE = Path(__file__).parent / "fixtures" / "tiny.pdf"
 
 
 def _config() -> WriteConfig:
+    token = os.environ.get("DSPACE_TEST_TOKEN")
+    if token:
+        return WriteConfig(base_url=BASE_URL, api_token=token)
     user = os.environ.get("DSPACE_TEST_USER")
     password = os.environ.get("DSPACE_TEST_PASSWORD")
     if not user or not password:
-        pytest.skip("set DSPACE_TEST_USER and DSPACE_TEST_PASSWORD to run live tests")
+        pytest.skip(
+            "set DSPACE_TEST_TOKEN or DSPACE_TEST_USER/DSPACE_TEST_PASSWORD "
+            "to run live tests"
+        )
     return WriteConfig(base_url=BASE_URL, username=user, password=password)
 
 

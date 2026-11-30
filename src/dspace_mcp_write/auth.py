@@ -10,6 +10,16 @@ This module holds the *pure* pieces of the auth layer:
   response header ``DSPACE-XSRF-TOKEN`` (the source of truth — not the cookie).
 * :func:`login_handshake` — the CSRF ``GET`` + login ``POST`` sequence that
   yields the ``Authorization: Bearer …`` JWT (spec D8).
+* :func:`bearer_header` / :data:`AUTH_SCHEME` — the ``Authorization`` header
+  format shared by both auth modes.
+* :func:`verify_token` — the DSpace-CRIS Personal Access Token self-check.
+
+Token mode: the profile-page Personal Access Token (DSpace-CRIS "machine
+token", a long-lived JWT) is used *as* the ``Authorization: Bearer …``
+credential — there is no login exchange. :func:`verify_token` validates it
+against ``GET /api/authn/status`` once at startup and reports the acting
+EPerson, so a revoked token fails loudly instead of quietly acting as
+anonymous.
 
 The event hooks themselves are bound methods on ``WriteClient`` because they
 need instance state (the current JWT and CSRF token); they live in
@@ -18,6 +28,7 @@ need instance state (the current JWT and CSRF token); they live in
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import httpx
@@ -25,6 +36,11 @@ from dspace_mcp.client import DSpaceError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Callable
+
+#: Authorization scheme DSpace expects (RFC 6750 bearer) — used by both modes.
+#: The login JWT arrives as ``Authorization: Bearer …`` and is stored verbatim;
+#: a Personal Access Token is wrapped with this scheme by :func:`bearer_header`.
+AUTH_SCHEME = "Bearer"
 
 #: Response header carrying the (rotating) CSRF token — the source of truth.
 CSRF_HEADER = "DSPACE-XSRF-TOKEN"
@@ -145,3 +161,78 @@ async def login_handshake(
     # The login response often carries a freshly rotated CSRF token; prefer it.
     rotated = get_csrf_token(login_resp)
     return jwt, (rotated or csrf)
+
+
+def bearer_header(token: str) -> str:
+    """Assemble the ``Authorization`` header value from a *bare* token.
+
+    DSpace strips the scheme leniently (``authHeader.replace("Bearer", "")``),
+    but we build a formally correct ``Bearer <token>`` header and never rely on
+    server leniency. Whatever feeds this (env var, token file) must already be
+    bare — ``config._normalize_token`` strips a pasted prefix at the boundary.
+    """
+    return f"{AUTH_SCHEME} {token}"
+
+
+def _token_rejected_message(where: str, status: int | None) -> str:
+    """One source of the actionable "your token was refused" wording."""
+    detail = f" (HTTP {status})" if status is not None else ""
+    return (
+        "Authentication failed: the repository rejected the configured "
+        f"Personal Access Token for {where}{detail}. The token is invalid, "
+        "expired or revoked — generate a new one on your DSpace profile page "
+        "(DSpace-CRIS: 'Access Token' card), or configure DSPACE_USERNAME and "
+        "DSPACE_PASSWORD instead."
+    )
+
+
+async def verify_token(http: httpx.AsyncClient, base_api_url: str) -> str | None:
+    """Validate a Personal Access Token and return the acting EPerson UUID.
+
+    Token-mode counterpart of :func:`login_handshake`: the credential is
+    static, so instead of a login exchange we ask ``GET {api}/authn/status``
+    with the ``Authorization: Bearer …`` header (already configured on
+    ``http`` or injected by the request hook). Requires ``authenticated: true``
+    and records the embedded EPerson so the operator can see *whose* rights
+    the server acts with. Success responses also carry a CSRF header, which
+    the client's response hook captures — the read path is thus primed for
+    later writes.
+
+    Raises :class:`DSpaceError` with actionable text on any refusal.
+    """
+    api = base_api_url.rstrip("/")
+    try:
+        response = await http.get(f"{api}/authn/status")
+    except httpx.HTTPError as exc:
+        # Transport-level failures read exactly like login_handshake's.
+        raise DSpaceError(
+            "Could not reach the DSpace authentication endpoint."
+        ) from exc
+
+    if response.status_code >= 400:
+        error = DSpaceError(
+            _token_rejected_message("/authn/status", response.status_code)
+        )
+        error.status = response.status_code
+        raise error
+
+    try:
+        payload = response.json()
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise DSpaceError(
+            "The repository accepted the Personal Access Token but returned "
+            "an unparsable /authn/status body."
+        ) from exc
+
+    if not isinstance(payload, dict) or payload.get("authenticated") is not True:
+        # A 200 with authenticated:false is DSpace's polite "not really "
+        # "logged in" — e.g. an IP-authenticated anonymous context. Treat it
+        # like a refusal: we cannot act as the intended EPerson.
+        error = DSpaceError(_token_rejected_message("/authn/status", None))
+        error.status = response.status_code
+        raise error
+
+    embedded = payload.get("_embedded")
+    eperson = embedded.get("eperson") if isinstance(embedded, dict) else None
+    uuid = eperson.get("uuid") if isinstance(eperson, dict) else None
+    return str(uuid) if uuid else None

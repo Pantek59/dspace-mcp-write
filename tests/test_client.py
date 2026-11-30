@@ -265,3 +265,101 @@ async def test_concurrent_401_reads_trigger_single_login():
         assert login_route.call_count == 1
         # ...and each of the five requests did 401 then retry (5 * 2 GETs).
         assert data_route.call_count == 10
+
+
+# --- token mode: static credential, no re-login -----------------------------
+
+
+async def test_token_401_read_does_not_relogin():
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+            login_route = _mock_login(router)
+            data_route = router.get(f"{API}/core/items/x").mock(
+                return_value=httpx.Response(401)
+            )
+            with pytest.raises(DSpaceError) as excinfo:
+                await client.get("/core/items/x")
+
+        assert excinfo.value.status == 401
+        assert "Personal Access Token" in excinfo.value.message
+        assert "profile page" in excinfo.value.message
+        assert login_route.call_count == 0  # no handshake POST at all
+        assert data_route.call_count == 1  # a static token cannot refresh
+
+
+async def test_token_401_write_does_not_relogin():
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+            login_route = _mock_login(router)
+            route = router.post(f"{API}/submission/workspaceitems").mock(
+                return_value=httpx.Response(401, json={"message": "bad token"})
+            )
+            with pytest.raises(DSpaceError) as excinfo:
+                await client.mutate(
+                    "POST", "/submission/workspaceitems", json={}, where="create item"
+                )
+
+        assert excinfo.value.status == 401
+        assert "Personal Access Token" in excinfo.value.message
+        # Body detail still surfaced (spec D9).
+        assert "bad token" in excinfo.value.message
+        assert login_route.call_count == 0
+        assert route.call_count == 1
+
+
+async def test_token_401_stream_does_not_relogin():
+    content_url = f"{API}/core/bitstreams/x/content"
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+            login_route = _mock_login(router)
+            content_route = router.get(content_url).mock(
+                return_value=httpx.Response(401)
+            )
+            with pytest.raises(DSpaceError) as excinfo:
+                await client.stream_bytes(content_url, max_bytes=10_000)
+
+        assert excinfo.value.status == 401
+        assert "Personal Access Token" in excinfo.value.message
+        assert login_route.call_count == 0
+        assert content_route.call_count == 1
+
+
+async def test_token_mode_403_csrf_refresh_retry_still_applies():
+    # CSRF is orthogonal to the auth mode: writes still rotate X-XSRF-TOKEN.
+    async with make_client(api_token="TOK") as client:
+        client._csrf = None
+        with respx.mock(assert_all_called=False) as router:
+
+            def responder(request):
+                if request.headers.get(CSRF_REQUEST_HEADER) == "fresh":
+                    return httpx.Response(200, json={"id": "ws1"})
+                return httpx.Response(403, headers={CSRF_HEADER: "fresh"})
+
+            route = router.patch(f"{API}/submission/workspaceitems/1").mock(
+                side_effect=responder
+            )
+            result = await client.mutate(
+                "PATCH",
+                "/submission/workspaceitems/1",
+                json=[{"op": "add", "path": "/sections/x/dc.title", "value": []}],
+                where="update workspace item metadata",
+            )
+
+        assert result == {"id": "ws1"}
+        assert route.call_count == 2
+        assert client._csrf == "fresh"
+
+
+async def test_token_request_headers_carry_bearer():
+    async with make_client(api_token="TOK") as client:
+        with respx.mock(assert_all_called=False) as router:
+
+            def responder(request):
+                if request.headers.get("Authorization") != "Bearer TOK":
+                    return httpx.Response(401)
+                return httpx.Response(200, json={"ok": True})
+
+            router.get(f"{API}/core/items/x").mock(side_effect=responder)
+            result = await client.get("/core/items/x")
+
+        assert result == {"ok": True}

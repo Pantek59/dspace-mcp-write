@@ -311,16 +311,26 @@ def build_server(config: WriteConfig) -> FastMCP:
                     f"dspace-mcp-write: startup probe failed: {exc}",
                     file=sys.stderr,
                 )
-            # Fail fast: without a working login the write tools are useless,
-            # so we surface the problem at startup instead of on first call.
+            # Fail fast: without working authentication the write tools are
+            # useless, so we surface the problem at startup instead of on the
+            # first call. Token mode verifies the Personal Access Token here;
+            # password mode performs the CSRF+JWT handshake.
             try:
                 await client.login()
             except DSpaceError as exc:
                 print(
-                    f"dspace-mcp-write: login failed: {exc}",
+                    f"dspace-mcp-write: authentication failed: {exc}",
                     file=sys.stderr,
                 )
                 raise
+            # Token mode: tell the operator whose rights this server acts
+            # with. The credential itself is never printed.
+            if client.eperson_uuid:
+                print(
+                    f"dspace-mcp-write: authenticated as eperson "
+                    f"{client.eperson_uuid}",
+                    file=sys.stderr,
+                )
             yield AppContext(client=client)
 
     mcp = FastMCP("dspace-mcp-write", lifespan=lifespan)
@@ -338,6 +348,16 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
+
+    # The token is the strictly stronger practice: a static, revocable
+    # credential instead of a stored password. Both being present is not an
+    # error (MCP-client env blocks often carry both), but say which one acts.
+    if config.api_token and (config.username or config.password):
+        print(
+            "dspace-mcp-write: both DSPACE_API_TOKEN and username/password are "
+            "configured; the API token takes precedence.",
+            file=sys.stderr,
+        )
 
     build_server(config).run()
     return 0

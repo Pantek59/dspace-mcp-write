@@ -11,6 +11,15 @@
   (``mutate`` / ``upload``) — plus a 403→refresh-CSRF→retry-once path for
   writes (spec D8/D9).
 
+Two authentication modes (``config.auth_mode``):
+
+* **Password mode** — the behaviour above, unchanged.
+* **Token mode** — a DSpace-CRIS Personal Access Token (``config.api_token``)
+  is a *static* credential: it is attached to every request from ``__init__``
+  on, verified once against ``/authn/status`` (``login()`` becomes a
+  verification), and a 401 means "generate a new token" — there is no re-login,
+  so the retry paths deliberately stand down (a token cannot refresh).
+
 Only the auth-relevant behaviour is overridden; everything else (pagination,
 the probe, capability detection) is inherited unchanged.
 """
@@ -28,9 +37,11 @@ from . import __version__
 from .auth import (
     CSRF_REQUEST_HEADER,
     LOGIN_PATHS,
+    bearer_header,
     csrf_token_from_response,
     login_handshake,
     same_origin,
+    verify_token,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -57,8 +68,15 @@ class WriteClient(DSpaceClient):
         self._jwt: str | None = None
         self._csrf: str | None = None
         self._login_lock = asyncio.Lock()
+        # UUID of the EPerson acting, learned from /authn/status in token mode.
+        self._eperson_uuid: str | None = None
         # The DSpace origin the JWT/CSRF may be attached to. Parsed once.
         self._base_origin = httpx.URL(config.base_url)
+        # Token mode: the Personal Access Token is static — no login exchange
+        # exists. Attach it immediately, so even the startup probe arrives
+        # authenticated and every later request carries the same credential.
+        if config.api_token:
+            self._jwt = bearer_header(config.api_token)
         # Hooks are registered HERE (not in build_http) because they need
         # instance state. httpx runs them on EVERY redirect hop, so both are
         # origin-scoped (see _inject_auth / _capture_csrf).
@@ -66,6 +84,15 @@ class WriteClient(DSpaceClient):
             "request": [self._inject_auth],
             "response": [self._capture_csrf],
         }
+
+    @property
+    def eperson_uuid(self) -> str | None:
+        """UUID of the EPerson acting (token mode), else ``None``.
+
+        Surfaced so the operator can confirm *whose* repository rights the
+        server holds; the token itself is never exposed.
+        """
+        return self._eperson_uuid
 
     @classmethod
     def build_http(cls, config: WriteConfig) -> httpx.AsyncClient:
@@ -113,16 +140,26 @@ class WriteClient(DSpaceClient):
         if token:
             self._csrf = token
 
-    # --- login (concurrency-safe) -------------------------------------------
+    # --- login / verify (concurrency-safe) -----------------------------------
 
     async def login(self) -> None:
-        """Perform the CSRF+JWT handshake, deduplicating concurrent callers.
+        """Establish authentication, deduplicating concurrent callers.
 
-        FastMCP dispatches tool calls concurrently, so when the JWT expires N
-        in-flight requests all get 401 at once. Each reads the JWT it *saw*
-        before contending for the lock; the first winner logs in and the rest
+        Password mode: perform the CSRF+JWT handshake; when the JWT expires N
+        in-flight requests all get 401 at once, and each reads the JWT it *saw*
+        before contending for the lock — the first winner logs in and the rest
         observe the refreshed token and return without a second login POST.
+
+        Token mode: the Personal Access Token is already attached to every
+        request; this verifies it once against ``/authn/status`` (fail fast and
+        record the acting EPerson). A second call is a no-op — a static token
+        cannot refresh, so there is nothing to re-do (and callers in the retry
+        paths are gated off in this mode anyway).
         """
+        if self.config.auth_mode == "token":
+            if self._eperson_uuid is None:
+                self._eperson_uuid = await verify_token(self.http, self.api_url)
+            return
         # Snapshot BEFORE acquiring the lock (atomic — no await in between).
         stale_jwt = self._jwt
         async with self._login_lock:
@@ -151,14 +188,25 @@ class WriteClient(DSpaceClient):
         """Map 401/403 to authenticated-account wording; else defer to parent.
 
         The read-only parent says "…anonymously"; here the server has a
-        configured account, so the diagnosis is different.
+        configured account, so the diagnosis is different. In token mode a 401
+        is a dead credential, not an expired session — the wording must send
+        the operator to the profile page, not to the config file alone.
         """
         if status == 401:
-            error = DSpaceError(
-                f"Authentication failed for {where}: the configured account "
-                "could not be authenticated. Check DSPACE_USERNAME and "
-                "DSPACE_PASSWORD."
-            )
+            if self.config.auth_mode == "token":
+                error = DSpaceError(
+                    f"Authentication failed for {where}: the repository "
+                    "rejected the configured Personal Access Token. It is "
+                    "invalid, expired or revoked — generate a new one on your "
+                    "DSpace profile page (DSpace-CRIS: 'Access Token' card), "
+                    "or configure DSPACE_USERNAME and DSPACE_PASSWORD instead."
+                )
+            else:
+                error = DSpaceError(
+                    f"Authentication failed for {where}: the configured "
+                    "account could not be authenticated. Check DSPACE_USERNAME"
+                    " and DSPACE_PASSWORD."
+                )
             error.status = status
             return error
         if status == 403:
@@ -191,13 +239,15 @@ class WriteClient(DSpaceClient):
 
         ``get_bitstream_text`` streams through here, bypassing
         ``_request_json``; without this override it would silently fail once
-        the JWT expired (spec D9).
+        the JWT expired (spec D9). Password mode only: a static token cannot
+        be refreshed, so a 401 in token mode propagates as-is — the parent's
+        error path then produces the token-aware wording.
         """
         try:
             return await super().stream_bytes(url, max_bytes=max_bytes)
         except DSpaceError as exc:
             # ``url`` is the absolute content URL, never a login path.
-            if exc.status != 401:
+            if exc.status != 401 or self.config.auth_mode != "password":
                 raise
             await self.login()
             return await super().stream_bytes(url, max_bytes=max_bytes)
@@ -210,9 +260,15 @@ class WriteClient(DSpaceClient):
         reach ``_request_json``); ``_is_login_path`` is a defensive backstop.
         We deliberately do NOT gate on a shared "login in progress" flag — that
         would make concurrent 401s re-raise instead of awaiting the single
-        in-flight login, defeating the dedup (spec D9).
+        in-flight login, defeating the dedup (spec D9). Token mode never
+        retries: a Personal Access Token cannot be exchanged or refreshed, so
+        the 401 must surface immediately.
         """
-        return status == 401 and not _is_login_path(where)
+        return (
+            status == 401
+            and not _is_login_path(where)
+            and self.config.auth_mode == "password"
+        )
 
     # --- write path ---------------------------------------------------------
 
@@ -299,12 +355,17 @@ class WriteClient(DSpaceClient):
         send: Callable[[], Awaitable[httpx.Response]],
         where: str,
     ) -> httpx.Response:
-        """Send, applying 401→relogin and 403→refresh-CSRF, each once."""
+        """Send, applying 401→relogin and 403→refresh-CSRF, each once.
+
+        401 handling applies to password mode only (a login JWT can be
+        replaced by a fresh login); in token mode it falls through to the
+        ``>= 400`` mapping, which raises the token-aware error once. Concurrent
+        401s in password mode dedup to a single login inside ``login()``.
+        """
         response = await send()
-        if response.status_code == 401:
+        if response.status_code == 401 and self.config.auth_mode == "password":
             # Expired JWT mid-session: re-login once, then replay (the request
-            # hook attaches the fresh bearer token). Concurrent 401s dedup to a
-            # single login inside login() itself.
+            # hook attaches the fresh bearer token).
             await self.login()
             response = await send()
         if response.status_code == 403:

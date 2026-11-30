@@ -574,3 +574,29 @@ docker-compose jako pewniejszą weryfikację przedwydaniową.
    bezpieczeństwa) + `publish.yml` z trusted publishing.
 8. Audyt `oss-github-publisher` bez blokerów; repo publiczne
    `mpasternak/dspace-mcp-write`.
+
+---
+
+## Dodatek (2026-11-30, v0.2.0): uwierzytelnianie tokenem DSpace-CRIS
+
+Powyższa specyfikacja opisuje v0.1.x (login hasłem jako jedyne poświadczenie).
+Fork `feat/api-token-auth` (v0.2.0) dodaje **tryb tokenowy** — pełny plan zmian:
+`docs/api-token-fork-plan.md`. W skrócie:
+
+- **Źródło poświadczenia:** Personal Access Token z profilu EPerson (DSpace-CRIS
+  „machine token" — długotrwały JWT z claim `machine`, wystawiany/odwoływany na
+  `/api/authn/machinetokens`; UI profilu: karta *Access Token*).
+- **Wire format:** `Authorization: Bearer <token>` na każdym żądaniu; weryfikacja
+  jednorazowa przez `GET /api/authn/status` (`authenticated: true`, zapis UUID
+  EPerson). Bez loginu POST — CSRF pochodzą z rotacji nagłówka jak wcześniej.
+- **Env/CLI:** `DSPACE_API_TOKEN` / `DSPACE_API_TOKEN_FILE`, flagi `--api-token`,
+  `--api-token-file`; token ma pierwszeństwo nad `DSPACE_USERNAME`/
+  `DSPACE_PASSWORD`, które pozostają trybem awaryjnym (kompatybilność 0.1.x).
+  Puste wartości zmiennych traktowane są jako „nieskonfigurowane" (MCPB
+  emituje `""`).
+- **401 w trybie tokenowym** nie uruchamia re-loginu — komunikat kieruje do
+  profilu po nowy token (statyczny token nie podlega wymianie); 403→refresh
+  CSRF→retry pozostaje bez zmian, jak cała machineria origin-scopingu.
+- Tabela env z sekcji „Konfiguracja" (linia ~398) obowiązuje z powyższymi
+  wyjątkami: `DSPACE_USERNAME`/`DSPACE_PASSWORD` nie są już wymagane, są
+  wymagane parami, gdy brak tokenu.

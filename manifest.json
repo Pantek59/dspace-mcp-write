@@ -2,9 +2,9 @@
   "manifest_version": "0.4",
   "name": "dspace-mcp-write",
   "display_name": "DSpace Repository (deposit & edit)",
-  "version": "0.1.0",
-  "description": "Authenticated write MCP server for DSpace 7+ repositories (deposit, upload, edit)",
-  "long_description": "Deposits items into a DSpace 7+ repository, uploads bitstreams, and edits metadata over the authenticated REST API — a superset of dspace-mcp, so the read tools are included too.\n\nThis server can CHANGE your repository. It signs in as the technical account you configure below and acts with that account's rights. Restrict it with the collection allow-list unless you intend it to write anywhere.",
+  "version": "0.2.0",
+  "description": "Authenticated write MCP server for DSpace 7+ repositories (API token or password auth; deposit, upload, edit)",
+  "long_description": "Deposits items into a DSpace 7+ repository, uploads bitstreams, and edits metadata over the authenticated REST API — a superset of dspace-mcp, so the read tools are included too.\n\nThis server can CHANGE your repository. It authenticates with a DSpace-CRIS Personal Access Token (from your profile page) or a username/password pair, and acts with that account's rights. Restrict it with the collection allow-list unless you intend it to write anywhere.",
   "author": {
     "name": "Michał Pasternak",
     "email": "michal.dtz@gmail.com"
@@ -34,6 +34,7 @@
       "args": ["run", "--directory", "${__dirname}", "mcpb/launch.py"],
       "env": {
         "DSPACE_BASE_URL": "${user_config.base_url}",
+        "DSPACE_API_TOKEN": "${user_config.api_token}",
         "DSPACE_USERNAME": "${user_config.username}",
         "DSPACE_PASSWORD": "${user_config.password}",
         "DSPACE_WRITE_COLLECTIONS": "${user_config.write_collections}",
@@ -48,17 +49,25 @@
       "description": "REST API root of your repository, e.g. https://demo.dspace.org/server — the /server endpoint, not the public web UI.",
       "required": true
     },
+    "api_token": {
+      "type": "string",
+      "title": "Personal Access Token (recommended)",
+      "description": "DSpace-CRIS API token from your account profile page (Profile → 'Access Token' / 'Personal Access Token' card). Takes precedence over the username/password pair when both are set.",
+      "required": false,
+      "sensitive": true,
+      "default": ""
+    },
     "username": {
       "type": "string",
       "title": "EPerson e-mail",
-      "description": "E-mail of the technical account used to authenticate. Use a dedicated account, not your personal administrator login.",
-      "required": true
+      "description": "E-mail of the technical account, used together with the password when no API token is configured. Use a dedicated account, not your personal administrator login.",
+      "required": false
     },
     "password": {
       "type": "string",
       "title": "Password",
-      "description": "Password for that account.",
-      "required": true,
+      "description": "Password for that account; only used when no API token is configured.",
+      "required": false,
       "sensitive": true
     },
     "write_collections": {
