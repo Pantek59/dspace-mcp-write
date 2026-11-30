@@ -224,21 +224,36 @@ DSPACE_BASE_URL=https://<your-uni-server>/server
 DSPACE_API_TOKEN=<personal-access-token>
 DSPACE_WRITE_COLLECTIONS=<collection-uuid>,<collection-uuid>
 LIBRECHAT_NETWORK=librechat_default   # `docker network ls` to check the name
+# Optional: pull the published image instead of building locally:
+# DSPACE_IMAGE=ghcr.io/pantek59/dspace-mcp-write:latest
 EOF
 
-# 2. Build and start the sidecar (joins the LibreChat network):
-docker compose up -d --build
+# 2. Start the sidecar (builds locally; with DSPACE_IMAGE set it pulls instead):
+docker compose up -d
+```
+
+> **Automatic container images.** GitHub Actions publishes the image on every
+> *new version*: a merge to `main` that bumps `version` in `pyproject.toml`
+> automatically tags `v<version>` and pushes
+> `ghcr.io/pantek59/dspace-mcp-write:<version>` + `:latest` (see
+> `.github/workflows/docker-image.yml`). Point `DSPACE_IMAGE` at the published
+> image and rebuilds stop being local. After the first publication, open the
+> package's page once and set its visibility to *public* (or configure a pull
+> secret), since GHCR packages start private.
 
 # 3. Point LibreChat at it in librechat.yaml:
-#
-# mcpServers:
-#   dspace-write:
-#     type: streamable-http
-#     url: http://dspace-mcp-write:8000/mcp
-#     # or, on older LibreChat versions, the SSE transport instead:
-#     # type: sse
-#     # url: http://dspace-mcp-write:8000/sse
 
+```yaml
+mcpServers:
+  dspace-write:
+    type: streamable-http
+    url: http://dspace-mcp-write:8000/mcp
+    # or, on older LibreChat versions, the SSE transport instead:
+    # type: sse
+    # url: http://dspace-mcp-write:8000/sse
+```
+
+```bash
 # 4. Restart LibreChat so it picks the MCP server up:
 docker compose restart api
 ```
