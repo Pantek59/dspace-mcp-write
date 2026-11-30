@@ -1,7 +1,7 @@
 [project]
 name = "dspace-mcp-write"
-version = "0.2.0"
-description = "Authenticated write MCP server for DSpace 7+ repositories (API token or password auth; deposit, upload, edit)"
+version = "0.3.0"
+description = "Authenticated write MCP server for DSpace 7+ repositories (API token or password auth; deposit, upload, edit; stdio/SSE/HTTP transports)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

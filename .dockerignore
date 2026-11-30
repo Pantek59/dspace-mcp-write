@@ -1,0 +1,16 @@
+# Keep the build context small; the image installs from pyproject + uv.lock.
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+tests
+docs
+mcpb
+.github
+Dockerfile
+docker-compose.yml
+.dockerignore

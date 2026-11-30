@@ -293,7 +293,11 @@ WRITE_TOOLS = (
 
 
 def build_server(config: WriteConfig) -> FastMCP:
-    """Assemble the MCP server: read tools plus the authenticated write tools."""
+    """Assemble the MCP server: read tools plus the authenticated write tools.
+
+    ``config.transport`` (via ``FastMCP.run``) selects stdio, SSE or
+    streamable-http serving; host/port bind is taken from the same config.
+    """
 
     @asynccontextmanager
     async def lifespan(_: FastMCP) -> AsyncIterator[AppContext]:
@@ -333,7 +337,15 @@ def build_server(config: WriteConfig) -> FastMCP:
                 )
             yield AppContext(client=client)
 
-    mcp = FastMCP("dspace-mcp-write", lifespan=lifespan)
+    mcp = FastMCP(
+        "dspace-mcp-write",
+        lifespan=lifespan,
+        # Bind address/port for the HTTP transports (stdio ignores these).
+        # On a localhost bind FastMCP additionally enables DNS-rebinding
+        # protection; a 0.0.0.0 bind (containers) is intentionally exempt.
+        host=config.host,
+        port=config.port,
+    )
     for fn in READ_TOOLS:
         mcp.tool()(fn)
     for fn in WRITE_TOOLS:
@@ -359,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
 
-    build_server(config).run()
+    build_server(config).run(transport=config.transport)
     return 0
 
 

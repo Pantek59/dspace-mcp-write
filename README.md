@@ -185,10 +185,14 @@ read.
 | `DSPACE_UPLOAD_MAX_MB` | `100` | refuse to upload files larger than this |
 | `DSPACE_TIMEOUT` | `15` | seconds per HTTP request |
 | `DSPACE_MAX_RESULTS` | `50` | ceiling on records the read tools return |
+| `DSPACE_TRANSPORT` | `stdio` | MCP transport: `stdio` (CLI/desktop MCP clients), `sse`, or `streamable-http` (containers) |
+| `DSPACE_HOST` | `127.0.0.1` | bind address for the HTTP transports — containers need `0.0.0.0` |
+| `DSPACE_PORT` | `8000` | TCP port for the HTTP transports (SSE serves `/sse`, HTTP serves `/mcp`) |
 
 Every variable has a matching flag (`--base-url`, `--api-token`,
 `--api-token-file`, `--username`, `--password`, `--write-collections`,
-`--upload-max-mb`, …). `DSPACE_WRITE_COLLECTIONS` bounds deposits and file
+`--upload-max-mb`, `--transport`, `--host`, `--port`, …).
+`DSPACE_WRITE_COLLECTIONS` bounds deposits and file
 uploads; it does **not** restrict `create_collection` / `create_community`,
 which have no target collection — rely on the account's permissions for those.
 
@@ -205,6 +209,50 @@ host (never leaking them to redirect targets such as S3/CDN), and discovers
 each collection's submission form at runtime rather than assuming a fixed field
 layout. The design and its rationale — including the API quirks verified
 against a live instance — live in `docs/superpowers/specs/`.
+
+## Docker / LibreChat
+
+Besides the stdio default (for desktop MCP clients), the server can serve
+`streamable-http` (`/mcp`) or `sse` (`/sse`) — enough to run as a **sidecar
+container next to a [LibreChat](https://librechat.ai) compose stack**, reachable
+by service name. A `docker-compose.yml` ships with the repo:
+
+```bash
+# 1. Credentials + base URL in a .env file next to docker-compose.yml:
+cat > .env <<'EOF'
+DSPACE_BASE_URL=https://<your-uni-server>/server
+DSPACE_API_TOKEN=<personal-access-token>
+DSPACE_WRITE_COLLECTIONS=<collection-uuid>,<collection-uuid>
+LIBRECHAT_NETWORK=librechat_default   # `docker network ls` to check the name
+EOF
+
+# 2. Build and start the sidecar (joins the LibreChat network):
+docker compose up -d --build
+
+# 3. Point LibreChat at it in librechat.yaml:
+#
+# mcpServers:
+#   dspace-write:
+#     type: streamable-http
+#     url: http://dspace-mcp-write:8000/mcp
+#     # or, on older LibreChat versions, the SSE transport instead:
+#     # type: sse
+#     # url: http://dspace-mcp-write:8000/sse
+
+# 4. Restart LibreChat so it picks the MCP server up:
+docker compose restart api
+```
+
+Notes:
+
+- The container is **stdio by default** (`docker run -i` desktop-style usage);
+  the compose file above already sets `DSPACE_TRANSPORT=streamable-http`,
+  `DSPACE_HOST=0.0.0.0`, `DSPACE_PORT=8000`.
+- Token-file mode works in the container: mount the file and set
+  `DSPACE_API_TOKEN_FILE` (see the commented `volumes:` block in
+  `docker-compose.yml`).
+- The tool schema is served over the MCP protocol the same way in every
+  transport — switching between stdio and HTTP modes needs no other config.
 
 ## Development
 

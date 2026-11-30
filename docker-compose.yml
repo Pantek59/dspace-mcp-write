@@ -1,0 +1,52 @@
+# dspace-mcp-write as a sidecar next to a LibreChat compose stack.
+#
+# Usage:
+#   1. Put your credentials in a `.env` file next to this file (see README):
+#        DSPACE_BASE_URL=https://<uni-server>/server
+#        DSPACE_API_TOKEN=<personal-access-token>
+#   2. Make sure the LibreChat network name matches (default:
+#        LIBRECHAT_NETWORK=librechat_default   — `docker network ls`).
+#   3. `docker compose up -d --build`
+#   4. Wire it into librechat.yaml (see README "Docker / LibreChat") and
+#      restart the LibreChat API container.
+#
+# The compose file builds from this repo by default; set DSPACE_IMAGE to pin a
+# prebuilt image instead.
+
+name: dspace-mcp-write
+
+services:
+  dspace-mcp-write:
+    build: ${DSPACE_BUILD:-.}
+    image: ${DSPACE_IMAGE:-dspace-mcp-write:local}
+    container_name: dspace-mcp-write
+    restart: unless-stopped
+    environment:
+      # Serving (HTTP transport so LibreChat can reach the container).
+      DSPACE_TRANSPORT: ${DSPACE_TRANSPORT:-streamable-http}
+      DSPACE_HOST: ${DSPACE_HOST:-0.0.0.0}
+      DSPACE_PORT: ${DSPACE_PORT:-8000}
+      # Credentials: token mode is preferred; the username/password pair is
+      # the fallback for instances without the profile-page token feature.
+      # An empty variable is treated as "not configured" by the server.
+      DSPACE_BASE_URL: ${DSPACE_BASE_URL:?set DSPACE_BASE_URL in .env}
+      DSPACE_API_TOKEN: ${DSPACE_API_TOKEN:-}
+      DSPACE_API_TOKEN_FILE: ${DSPACE_API_TOKEN_FILE:-}
+      DSPACE_USERNAME: ${DSPACE_USERNAME:-}
+      DSPACE_PASSWORD: ${DSPACE_PASSWORD:-}
+      # Safety rails.
+      DSPACE_WRITE_COLLECTIONS: ${DSPACE_WRITE_COLLECTIONS:-}
+      DSPACE_UPLOAD_MAX_MB: ${DSPACE_UPLOAD_MAX_MB:-100}
+      DSPACE_TIMEOUT: ${DSPACE_TIMEOUT:-15}
+      DSPACE_MAX_RESULTS: ${DSPACE_MAX_RESULTS:-50}
+    # Optional: mount a token file instead of passing the token as env
+    # (uncomment and set DSPACE_API_TOKEN_FILE=/run/secrets/dspace_api_token):
+    # volumes:
+    #   - ./dspace_api_token.txt:/run/secrets/dspace_api_token:ro
+    networks:
+      - librechat
+
+networks:
+  librechat:
+    external: true
+    name: ${LIBRECHAT_NETWORK:-librechat_default}

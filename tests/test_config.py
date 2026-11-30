@@ -24,6 +24,9 @@ _CONFIG_ENV_VARS = (
     "DSPACE_UPLOAD_MAX_MB",
     "DSPACE_TIMEOUT",
     "DSPACE_MAX_RESULTS",
+    "DSPACE_TRANSPORT",
+    "DSPACE_HOST",
+    "DSPACE_PORT",
 )
 
 
@@ -414,3 +417,116 @@ def test_parse_args_blank_api_token_is_unset(monkeypatch: pytest.MonkeyPatch) ->
                 "   ",
             ]
         )
+
+
+# --- transport / host / port (container serving) -----------------------------
+
+
+def test_serving_defaults() -> None:
+    cfg = config_from_env(_base_env())
+    assert cfg.transport == "stdio"
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 8000
+
+
+def test_serving_env_values() -> None:
+    cfg = config_from_env(
+        _base_env(
+            DSPACE_TRANSPORT="streamable-http",
+            DSPACE_HOST="0.0.0.0",
+            DSPACE_PORT="8935",
+        )
+    )
+    assert cfg.transport == "streamable-http"
+    assert cfg.host == "0.0.0.0"
+    assert cfg.port == 8935
+
+
+def test_transport_invalid_raises() -> None:
+    with pytest.raises(ValueError, match="DSPACE_TRANSPORT.*websocket"):
+        config_from_env(_base_env(DSPACE_TRANSPORT="websocket"))
+
+
+def test_port_out_of_range_raises() -> None:
+    for bad in ("0", "70000"):
+        with pytest.raises(ValueError, match="DSPACE_PORT"):
+            config_from_env(_base_env(DSPACE_PORT=bad))
+
+
+def test_port_non_integer_raises() -> None:
+    with pytest.raises(ValueError, match="DSPACE_PORT"):
+        config_from_env(_base_env(DSPACE_PORT="89o5"))
+
+
+def test_port_blank_env_is_default() -> None:
+    # MCPB/installer-style empty strings must not crash the int conversion.
+    cfg = config_from_env(_base_env(DSPACE_PORT=""))
+    assert cfg.port == 8000
+
+
+def test_parse_args_serving_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in _CONFIG_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    cfg = parse_args(
+        [
+            "--base-url",
+            "https://dspace.example.org/server",
+            "--username",
+            "tech@example.org",
+            "--password",
+            "secret",
+            "--transport",
+            "sse",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9000",
+        ]
+    )
+    assert cfg.transport == "sse"
+    assert cfg.host == "0.0.0.0"
+    assert cfg.port == 9000
+
+
+def test_parse_args_transport_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in _CONFIG_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DSPACE_BASE_URL", "https://dspace.example.org/server")
+    monkeypatch.setenv("DSPACE_API_TOKEN", "tok")
+    monkeypatch.setenv("DSPACE_TRANSPORT", "streamable-http")
+    cfg = parse_args([])
+    assert cfg.transport == "streamable-http"
+
+
+def test_parse_args_unknown_transport_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in _CONFIG_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(SystemExit):
+        parse_args(
+            [
+                "--base-url",
+                "https://dspace.example.org/server",
+                "--username",
+                "tech@example.org",
+                "--password",
+                "secret",
+                "--transport",
+                "grpc",
+            ]
+        )
+
+
+def test_env_transport_invalid_rejected_by_shared_validator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The CLI choices={} guard does not apply to env values, so the shared
+    # validator must catch them too.
+    for var in _CONFIG_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DSPACE_BASE_URL", "https://dspace.example.org/server")
+    monkeypatch.setenv("DSPACE_API_TOKEN", "tok")
+    monkeypatch.setenv("DSPACE_TRANSPORT", "ws")
+    with pytest.raises(ValueError, match="DSPACE_TRANSPORT"):
+        parse_args([])

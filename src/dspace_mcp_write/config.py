@@ -17,7 +17,11 @@ Two authentication modes are supported:
 A configured token always wins over username/password; leftovers are accepted
 (not an error) so MCP-client env blocks can carry both, and the server notes
 the precedence on startup. Blank/whitespace variables are treated as unset:
-MCPB installers may emit ``""`` for optional string fields.
+MCPB installers may emit ``""`` for optional string fields. Serving is selected
+by ``DSPACE_TRANSPORT`` (stdio | sse | streamable-http) with ``DSPACE_HOST`` /
+``DSPACE_PORT`` for the HTTP transports - the stdio default preserves desktop
+MCP-client behavior, while the HTTP transports serve container deployments
+(e.g. a LibreChat sidecar).
 
 All user-facing strings are in English - this is an international package.
 """
@@ -43,6 +47,9 @@ ENV_WRITE_COLLECTIONS = "DSPACE_WRITE_COLLECTIONS"
 ENV_UPLOAD_MAX_MB = "DSPACE_UPLOAD_MAX_MB"
 ENV_TIMEOUT = "DSPACE_TIMEOUT"
 ENV_MAX_RESULTS = "DSPACE_MAX_RESULTS"
+ENV_TRANSPORT = "DSPACE_TRANSPORT"
+ENV_HOST = "DSPACE_HOST"
+ENV_PORT = "DSPACE_PORT"
 
 # Kept in step with dspace_mcp.config; duplicated because the contract permits
 # reusing only ``Config`` and ``normalize_base_url`` from that module.
@@ -77,6 +84,14 @@ class WriteConfig(Config):
     upload_max_mb: int = DEFAULT_UPLOAD_MAX_MB
     #: DSpace-CRIS Personal Access Token (a long-lived profile-page credential).
     api_token: str | None = None
+    #: MCP transport: "stdio" (CLI/desktop default), "sse" or "streamable-http"
+    #: (container deployments, e.g. a LibreChat sidecar).
+    transport: str = "stdio"
+    #: Bind address for the HTTP transports (ignored by stdio). Containers need
+    #: 0.0.0.0; the default only serves localhost.
+    host: str = "127.0.0.1"
+    #: TCP port for the HTTP transports (SSE: /sse, HTTP: /mcp).
+    port: int = 8000
 
     @property
     def auth_mode(self) -> str:
@@ -184,6 +199,46 @@ def _resolve_token(value: str | None, file: str | None) -> str | None:
     return None
 
 
+#: MCP transports the server can serve - exactly the ones FastMCP implements.
+TRANSPORTS = ("stdio", "sse", "streamable-http")
+#: TCP port the HTTP transports listen on when ``DSPACE_PORT`` is not set.
+DEFAULT_PORT = 8000
+
+
+def _resolve_network(
+    transport: str | None,
+    host: str | None,
+    port: str | int | None,
+) -> tuple[str, str, int]:
+    """Validate transport/host/port; return ``(transport, host, port)``.
+
+    Shared by the env and CLI loaders so both reject the same things with the
+    same words. ``stdio`` ignores host/port, but they are validated anyway -
+    a bad value is almost always a config typo worth surfacing early.
+    """
+    resolved_transport = _unset_if_blank(transport) or "stdio"
+    if resolved_transport not in TRANSPORTS:
+        raise ValueError(
+            f"Invalid {ENV_TRANSPORT}: {resolved_transport!r}. Supported "
+            f"transports are: {', '.join(TRANSPORTS)}."
+        )
+    resolved_host = _unset_if_blank(host) or "127.0.0.1"
+    if port is None or not str(port).strip():
+        resolved_port = DEFAULT_PORT
+    else:
+        try:
+            resolved_port = int(port)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid {ENV_PORT}: {port!r} is not an integer."
+            ) from exc
+        if not 1 <= resolved_port <= 65535:
+            raise ValueError(
+                f"Invalid {ENV_PORT}: {resolved_port} is outside 1-65535."
+            )
+    return resolved_transport, resolved_host, resolved_port
+
+
 def _parse_collections(raw: str | None) -> tuple[str, ...]:
     """Parse a CSV of collection UUIDs; empty/unset means "all collections"."""
     if raw is None:
@@ -242,6 +297,10 @@ def config_from_env(env: Mapping[str, str] | None = None) -> WriteConfig:
 
     api_token = _resolve_token(env.get(ENV_API_TOKEN), env.get(ENV_API_TOKEN_FILE))
 
+    transport, host, port = _resolve_network(
+        env.get(ENV_TRANSPORT), env.get(ENV_HOST), env.get(ENV_PORT)
+    )
+
     username = _unset_if_blank(env.get(ENV_USERNAME))
     username = username.strip() if username is not None else None
     # Password is passed through verbatim: stripping a secret could corrupt
@@ -270,6 +329,9 @@ def config_from_env(env: Mapping[str, str] | None = None) -> WriteConfig:
         username=username,
         password=password,
         write_collections=_parse_collections(env.get(ENV_WRITE_COLLECTIONS)),
+        transport=transport,
+        host=host,
+        port=port,
         upload_max_mb=_positive_from_env(
             env,
             ENV_UPLOAD_MAX_MB,
@@ -304,6 +366,36 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             f"Base URL of the DSpace server, e.g. {EXAMPLE_BASE_URL}. "
             f"Defaults to ${ENV_BASE_URL}."
+        ),
+    )
+    parser.add_argument(
+        "--transport",
+        metavar="TRANSPORT",
+        choices=TRANSPORTS,
+        default=None,
+        help=(
+            "MCP transport to serve: stdio (default, for CLI/desktop MCP "
+            "clients), sse, or streamable-http (for container deployments, "
+            f"e.g. a LibreChat sidecar). Defaults to ${ENV_TRANSPORT}."
+        ),
+    )
+    parser.add_argument(
+        "--host",
+        metavar="ADDR",
+        default=None,
+        help=(
+            "Bind address for the HTTP transports (stdio ignores it). "
+            f"Containers need 0.0.0.0. Defaults to ${ENV_HOST}."
+        ),
+    )
+    parser.add_argument(
+        "--port",
+        metavar="PORT",
+        type=int,
+        default=None,
+        help=(
+            "TCP port for the HTTP transports (SSE serves /sse, HTTP serves "
+            f"/mcp). Defaults to {DEFAULT_PORT}, or ${ENV_PORT}."
         ),
     )
     parser.add_argument(
@@ -438,6 +530,12 @@ def parse_args(argv: list[str] | None = None) -> WriteConfig:
         ),
     )
 
+    transport, host, port = _resolve_network(
+        args.transport if args.transport is not None else env.get(ENV_TRANSPORT),
+        args.host if args.host is not None else env.get(ENV_HOST),
+        args.port if args.port is not None else env.get(ENV_PORT),
+    )
+
     username_raw = args.username if args.username is not None else env.get(ENV_USERNAME)
     username = _unset_if_blank(username_raw)
     username = username.strip() if username is not None else None
@@ -470,6 +568,9 @@ def parse_args(argv: list[str] | None = None) -> WriteConfig:
         username=username,
         password=password,
         write_collections=_parse_collections(raw_collections),
+        transport=transport,
+        host=host,
+        port=port,
         upload_max_mb=_resolve_number(
             args.upload_max_mb,
             label="--upload-max-mb",
