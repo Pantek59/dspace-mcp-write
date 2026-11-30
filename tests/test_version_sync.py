@@ -32,9 +32,7 @@ def _manifest_version() -> str:
 def _uv_lock_root_version() -> str | None:
     """The root package's version entry in uv.lock (name/version adjacency)."""
     text = (_ROOT / "uv.lock").read_text(encoding="utf-8")
-    match = re.search(
-        r'name = "dspace-mcp-write"\nversion = "([^"]+)"', text
-    )
+    match = re.search(r'name = "dspace-mcp-write"\nversion = "([^"]+)"', text)
     return match.group(1) if match else None
 
 

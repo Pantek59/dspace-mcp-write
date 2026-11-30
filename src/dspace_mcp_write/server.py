@@ -331,8 +331,7 @@ def build_server(config: WriteConfig) -> FastMCP:
             # with. The credential itself is never printed.
             if client.eperson_uuid:
                 print(
-                    f"dspace-mcp-write: authenticated as eperson "
-                    f"{client.eperson_uuid}",
+                    f"dspace-mcp-write: authenticated as eperson {client.eperson_uuid}",
                     file=sys.stderr,
                 )
             yield AppContext(client=client)

@@ -233,9 +233,7 @@ def _resolve_network(
                 f"Invalid {ENV_PORT}: {port!r} is not an integer."
             ) from exc
         if not 1 <= resolved_port <= 65535:
-            raise ValueError(
-                f"Invalid {ENV_PORT}: {resolved_port} is outside 1-65535."
-            )
+            raise ValueError(f"Invalid {ENV_PORT}: {resolved_port} is outside 1-65535.")
     return resolved_transport, resolved_host, resolved_port
 
 

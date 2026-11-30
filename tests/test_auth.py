@@ -173,9 +173,7 @@ async def test_token_mode_verify_captures_csrf_and_eperson():
 async def test_token_mode_rejects_invalid_token():
     async with make_client(api_token="TOK") as client:
         with respx.mock(assert_all_called=False) as router:
-            router.get(f"{API}/authn/status").mock(
-                return_value=httpx.Response(401)
-            )
+            router.get(f"{API}/authn/status").mock(return_value=httpx.Response(401))
             with pytest.raises(DSpaceError) as excinfo:
                 await client.login()
         assert excinfo.value.status == 401
