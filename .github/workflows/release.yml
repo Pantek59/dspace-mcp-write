@@ -1,0 +1,204 @@
+name: Release (version + image)
+
+# Automatic semantic versioning plus the container image, in one workflow.
+#
+# A merge to `main` that carries Conventional Commits gets its version bumped
+# automatically by python-semantic-release (rules in `[tool.semantic_release]`,
+# pyproject.toml):
+#
+#   feat!: / fix!: / BREAKING CHANGE:  ->  major (on 0.x: the minor)
+#   feat:                              ->  minor
+#   fix:, perf:                        ->  patch
+#   chore:, docs:, ci:, refactor:, …   ->  no bump (no release)
+#
+# When the version actually moves, the release commit also realigns `uv.lock`
+# (via `uv lock`), a `v<version>` tag is pushed, and the container image is
+# built and published to `ghcr.io/<owner>/dspace-mcp-write` (`<version>`,
+# `v<version>` and `:latest`). On commits exempt from bumping nothing is
+# released — which makes manual `version = "…"` edits on main pointless, so
+# don't.
+#
+# `workflow_dispatch` with `force=true` rebuilds the image for the *current*
+# version and moves its tags — for when the image needs rebuilding without a
+# version change. `force` only acts on `refs/heads/main`.
+#
+# Kept separate from publish.yml (PyPI trusted publishing) and its
+# `id-token: write`: this workflow only needs `contents: write` (release
+# commit + tag) and `packages: write` (GHCR push).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild and move the image tags for the current version"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # Full history and all tags: python-semantic-release computes the
+          # next version from the commit list since the last v-tag.
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+
+      - name: Test before releasing anything
+        run: |
+          uv sync --dev
+          uv run pytest -q
+
+      - name: Decide whether a release is due
+        id: decide
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          current="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -1)"
+          if [ -z "$current" ]; then
+            echo "::error::No 'version = \"…\"' line found in pyproject.toml."
+            exit 1
+          fi
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          last_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "last_tag=$last_tag" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${owner}/dspace-mcp-write" >> "$GITHUB_OUTPUT"
+
+          on_main="$([ "${GITHUB_REF}" = "refs/heads/main" ] && echo true || echo false)"
+
+          # Versioning and publishing act on main only; force-rebuilds too
+          # (publishing images from arbitrary branch heads is a footgun).
+          if [ "$on_main" != "true" ]; then
+            echo "Not on main - nothing to do."
+            echo "psr=false" >> "$GITHUB_OUTPUT"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # python-semantic-release only runs when there are commits after the
+          # last release tag. Zero fresh commits means main == last release.
+          fresh_commits=999999
+          if [ -n "$last_tag" ]; then
+            fresh_commits="$(git rev-list --count "${last_tag}..HEAD")"
+          fi
+          if [ "$fresh_commits" -gt 0 ]; then
+            echo "psr=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No commits since $last_tag - nothing to release."
+            echo "psr=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # force=true rebuilds the image for the version we already have.
+          if [ "${FORCE}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply the automatic version bump
+        id: bump
+        if: steps.decide.outputs.psr == 'true'
+        env:
+          # python-semantic-release rewrites the version files configured in
+          # pyproject.toml: pyproject.toml (project.version) and
+          # manifest.json (version). Commit/tag/push are done here explicitly
+          # so the release commit also carries the realigned uv.lock.
+          CURRENT: ${{ steps.decide.outputs.current }}
+          RELEASE_NAME: "Pantek59"
+          RELEASE_EMAIL: "6606496+Pantek59@users.noreply.github.com"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          uv run semantic-release version \
+            --no-commit --no-tag --no-push \
+            --no-changelog --no-vcs-release
+
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -1)"
+          echo "image=${{ steps.decide.outputs.image }}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+          if [ "$version" = "$CURRENT" ]; then
+            # python-semantic-release found only bump-exempt commits since the
+            # last tag; leave the tree as it was.
+            echo "No version change resulted; nothing to commit."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Realign the lockfile with the bumped project version, then cut a
+          # single release commit carrying all version artifacts.
+          uv lock
+          git add -A
+          git -c user.name="${RELEASE_NAME}" \
+              -c user.email="${RELEASE_EMAIL}" \
+              commit -m "chore(release): ${version}"
+          git tag "v${version}"
+          git push origin main "v${version}"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "Released ${version}: release commit, tag v${version}, both pushed."
+
+      - name: Log in to GHCR
+        if: steps.decide.outputs.build == 'true' || steps.bump.outputs.build == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        if: steps.decide.outputs.build == 'true' || steps.bump.outputs.build == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build and push image
+        if: steps.decide.outputs.build == 'true' || steps.bump.outputs.build == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.bump.outputs.image || steps.decide.outputs.image }}:${{ steps.bump.outputs.version || steps.decide.outputs.current }}
+            ${{ steps.bump.outputs.image || steps.decide.outputs.image }}:v${{ steps.bump.outputs.version || steps.decide.outputs.current }}
+            ${{ steps.bump.outputs.image || steps.decide.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          {
+            echo "### dspace-mcp-write release"
+            echo
+            if [ "${BUMP_BUILD}" = "true" ] || [ "${FORCED_BUILD}" = "true" ]; then
+              echo "Image \`${IMAGE}:${VERSION}\` published (plus \`v${VERSION}\`"
+              echo "and \`:latest\`) from commit \`${GITHUB_SHA}\`."
+              if [ "${BUMP_BUILD}" = "true" ]; then
+                echo
+                echo "Version bump applied automatically by python-semantic-release."
+              else
+                echo
+                echo "Forced rebuild of the existing version."
+              fi
+            else
+              echo "Nothing released: no version-bumping commits since \`${LAST_TAG:-the repository start}\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          BUMP_BUILD: ${{ steps.bump.outputs.build }}
+          FORCED_BUILD: ${{ steps.decide.outputs.build }}
+          IMAGE: ${{ steps.bump.outputs.image || steps.decide.outputs.image }}
+          VERSION: ${{ steps.bump.outputs.version || steps.decide.outputs.current }}
+          LAST_TAG: ${{ steps.decide.outputs.last_tag }}

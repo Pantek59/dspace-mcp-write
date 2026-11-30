@@ -42,6 +42,7 @@ dspace-mcp-write = "dspace_mcp_write.server:main"
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "python-semantic-release>=10.7.0",
     "respx>=0.21",
     "ruff>=0.6",
 ]
@@ -55,6 +56,38 @@ packages = ["src/dspace_mcp_write"]
 
 [tool.hatch.build.targets.sdist]
 include = ["src/dspace_mcp_write", "tests", "README.md", "LICENSE"]
+
+# --- Automatic versioning ----------------------------------------------------
+# python-semantic-release (v10) drives version bumps on `main` from Conventional
+# Commits; `.github/workflows/release.yml` then publishes the container image
+# for the resulting tag. Keep this table in sync with that workflow.
+#
+# Bump rules (Conventional Commits, active configuration below):
+#   feat!: / fix!: / BREAKING CHANGE: -> major (on 0.x: the minor bump,
+#                                       major_on_zero=false is the default)
+#   feat                              -> minor
+#   fix / perf                        -> patch
+#   chore / docs / ci / refactor …    -> no bump (no release)
+#
+# allow_zero_version=true keeps 1.0.0 a deliberate choice: without it, v10's
+# default forces every release of a 0.x project straight to 1.0.0.
+[tool.semantic_release]
+version_toml = ["pyproject.toml:project.version"]
+# The MCPB manifest carries its own version string; keep it aligned.
+version_variables = ["manifest.json:version"]
+commit_parser = "conventional"
+allow_zero_version = true
+# Release commits land under the fork owner's identity (Pantek59), matching
+# the rest of this fork's history.
+commit_author = "Pantek59 <6606496+Pantek59@users.noreply.github.com>"
+commit_message = "chore(release): {version}"
+tag_format = "v{version}"
+
+[tool.semantic_release.branches.main]
+match = "(main|master)"
+# Explicit so the CLI behaves identically on any local branch and in CI.
+prerelease = false
+prerelease_token = "rc"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

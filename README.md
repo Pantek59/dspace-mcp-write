@@ -232,14 +232,24 @@ EOF
 docker compose up -d
 ```
 
-> **Automatic container images.** GitHub Actions publishes the image on every
-> *new version*: a merge to `main` that bumps `version` in `pyproject.toml`
-> automatically tags `v<version>` and pushes
-> `ghcr.io/pantek59/dspace-mcp-write:<version>` + `:latest` (see
-> `.github/workflows/docker-image.yml`). Point `DSPACE_IMAGE` at the published
-> image and rebuilds stop being local. After the first publication, open the
-> package's page once and set its visibility to *public* (or configure a pull
-> secret), since GHCR packages start private.
+> **Automatic versioning + container images.** Versioning is driven by
+> [python-semantic-release](https://python-semantic-release.readthedocs.io/)
+> from [Conventional Commits](https://www.conventionalcommits.org/):
+>
+> | Commit on `main` | Result |
+> |---|---|
+> | `feat: …` | minor bump (`0.3.0` → `0.4.0`) |
+> | `fix: …` / `perf: …` | patch bump (`0.3.0` → `0.3.1`) |
+> | `feat!: …` / `BREAKING CHANGE:` | major (on `0.x`: minor bump) |
+> | `chore:`, `docs:`, `ci:`, … | no release |
+>
+> Every push to `main` runs `.github/workflows/release.yml`: it updates
+> `version` in `pyproject.toml`/`manifest.json`/`uv.lock`, commits that as
+> `chore(release): x.y.z`, tags `vx.y.z`, and pushes
+> `ghcr.io/pantek59/dspace-mcp-write:x.y.z` + `:latest` — no manual steps. To
+> check what the next release would be locally:
+> `uv run semantic-release --noop version --print`. Point `DSPACE_IMAGE` at
+> the published image and builds stop being local.
 
 # 3. Point LibreChat at it in librechat.yaml:
 
