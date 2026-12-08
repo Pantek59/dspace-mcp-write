@@ -1,0 +1,127 @@
+name: Docker (manual build & push)
+
+# Manually builds the container image from any branch, tag or commit SHA and
+# pushes it to ghcr.io/<owner>/dspace-mcp-write.
+#
+# This is NOT the release path. release.yml owns versioned publishing on main
+# (and its `force` dispatch re-tags the current version there). This workflow
+# covers everything else — publishing a test image from a feature branch,
+# rebuilding a published tag's image, debugging a Dockerfile change — without
+# touching version tags; `:latest` stays reserved for releases.
+#
+# Tagging (docker/metadata-action, git context):
+#   branch ref  ->  <branch>, sha-<short>
+#   tag v1.2.3  ->  v1.2.3, 1.2.3, sha-<short>
+# The short commit SHA is always added so a re-pushed, re-built ref can't
+# silently shadow what somebody already pulled by that tag.
+#
+# Tests live in ci.yml (PR / push to main); the smoke test below covers what
+# they can't: that the image as assembled actually runs its entry point.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit SHA to build (empty: this workflow's branch)"
+        required: false
+        default: ""
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write # to push to GHCR
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: docker/metadata-action derives branch/tag/SHA names from
+      # the checked-out git state, which needs an unshallow clone to be
+      # reliable.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # An empty input falls back to the branch the workflow was dispatched
+          # from; a value may be e.g. `main`, `v0.5.0` or a commit SHA.
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          context: git # from the checkout above, not the dispatch event
+          # metadata-action lowercases the owner, so this works for both the
+          # upstream repo and the fork.
+          images: ghcr.io/${{ github.repository_owner }}/dspace-mcp-write
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-,format=short
+
+      # Same reasoning as mcpb.yml's bundle smoke test: an image that reaches
+      # the registry but can't start is worse than no image. An import — not a
+      # full MCP handshake — on purpose: startup validates configuration and
+      # would need a live DSpace to reach `initialize`. The push below rebuilds
+      # from the same layer cache, so the second build is nearly free.
+      - name: Build for smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          tags: dspace-mcp-write:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint python dspace-mcp-write:smoke \
+            -c "from dspace_mcp_write.server import main; assert callable(main); print('image imports cleanly')"
+
+      - name: Build and push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          set -euo pipefail
+          # GITHUB_SHA tracks the dispatching branch, not what inputs.ref checked
+          # out — the built commit comes from git.
+          commit="$(git rev-parse --short HEAD)"
+          {
+            echo "### dspace-mcp-write manual image build"
+            echo
+            echo "Pushed \`${IMAGE}\` from \`${REF}\` (commit \`${commit}\`):"
+            echo
+            echo "\`\`\`"
+            printf '%s\n' "${TAGS}"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          # inputs.ref is user-entered text and travels through env rather than
+          # being spliced into the shell line (same reasoning as mcpb.yml).
+          IMAGE: ghcr.io/${{ github.repository_owner }}/dspace-mcp-write
+          REF: ${{ inputs.ref || github.ref }}
+          TAGS: ${{ steps.meta.outputs.tags }}
