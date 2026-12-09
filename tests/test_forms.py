@@ -163,6 +163,59 @@ async def test_detect_form_sections_reraises_other_errors() -> None:
         await detect_form_sections(client, ["boom"])
 
 
+async def test_detect_skips_structural_sections_without_request() -> None:
+    # Types advertised by the submission definition: structural sections are
+    # never requested (the probe endpoint may even 500 on them, as on some
+    # instances), only form-typed ids are.
+    client = FakeClient(
+        {
+            "license": 500,
+            "upload": 500,
+            "publicationStep": PUBLICATION_STEP,
+        }
+    )
+    sections = await detect_form_sections(
+        client,
+        ["license", "publicationStep", "upload"],
+        section_types={
+            "license": "license",
+            "publicationStep": "submission-form",
+            "upload": "upload",
+        },
+    )
+    assert set(sections) == {"publicationStep"}
+    assert sections["publicationStep"]
+    assert client.calls == ["/config/submissionforms/publicationStep"]
+
+
+async def test_detect_unknown_ids_are_still_probed() -> None:
+    # An id missing from the type map has no advertised type -> probe it.
+    client = FakeClient(
+        {"traditionalpagetwo": 404, "publicationStep": PUBLICATION_STEP}
+    )
+    sections = await detect_form_sections(
+        client,
+        ["traditionalpagetwo", "publicationStep"],
+        section_types={"publicationStep": "submission-form"},
+    )
+    assert list(sections) == ["publicationStep"]
+    assert client.calls == [
+        "/config/submissionforms/traditionalpagetwo",
+        "/config/submissionforms/publicationStep",
+    ]
+
+
+async def test_detect_form_type_section_500_still_raises() -> None:
+    # A 500 on a section that *is* advertised as a form is a real error.
+    client = FakeClient({"publicationStep": 500})
+    with pytest.raises(DSpaceError):
+        await detect_form_sections(
+            client,
+            ["publicationStep"],
+            section_types={"publicationStep": "submission-form"},
+        )
+
+
 async def test_detect_form_sections_preserves_order() -> None:
     client = FakeClient(
         {

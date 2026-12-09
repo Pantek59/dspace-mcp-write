@@ -134,6 +134,10 @@ async def test_create_happy_path():
     respx.post(f"{API}/submission/workspaceitems").mock(
         return_value=httpx.Response(201, json=_create_response())
     )
+    # No advertised types -> all sections are probed (legacy behavior).
+    respx.get(f"{API}/config/submissiondefinitions/search/findByCollection").mock(
+        return_value=httpx.Response(404, json={"message": "endpoint absent"})
+    )
     _mock_submission_forms()
     patch = respx.patch(WS).mock(return_value=httpx.Response(200, json={"id": 1001}))
     async with make_client() as client:
@@ -149,6 +153,9 @@ async def test_create_happy_path():
 async def test_create_partial_failure_keeps_draft():
     respx.post(f"{API}/submission/workspaceitems").mock(
         return_value=httpx.Response(201, json=_create_response())
+    )
+    respx.get(f"{API}/config/submissiondefinitions/search/findByCollection").mock(
+        return_value=httpx.Response(404, json={"message": "endpoint absent"})
     )
     _mock_submission_forms()
     respx.patch(WS).mock(
@@ -171,6 +178,9 @@ async def test_create_partial_failure_keeps_draft():
 async def test_create_unroutable_discards_and_raises():
     respx.post(f"{API}/submission/workspaceitems").mock(
         return_value=httpx.Response(201, json=_create_response())
+    )
+    respx.get(f"{API}/config/submissiondefinitions/search/findByCollection").mock(
+        return_value=httpx.Response(404, json={"message": "endpoint absent"})
     )
     _mock_submission_forms()
     delete = respx.delete(WS).mock(return_value=httpx.Response(204))
@@ -201,6 +211,9 @@ async def test_update_ws_whitelist_rejects():
 @respx.mock
 async def test_update_ws_happy_path():
     respx.get(WS).mock(return_value=httpx.Response(200, json=_draft()))
+    respx.get(f"{API}/config/submissiondefinitions/search/findByCollection").mock(
+        return_value=httpx.Response(404, json={"message": "endpoint absent"})
+    )
     _mock_submission_forms()
     patch = respx.patch(WS).mock(return_value=httpx.Response(200, json={}))
     async with make_client() as client:
@@ -563,3 +576,108 @@ async def test_get_submission_form_read_only():
     assert result["collection"] == COLLECTION
     assert "publicationStep" in result["sections"]
     assert "dc.title" in result["required"]
+
+
+# --------------------------------------------------------------------------- #
+# Structural sections are typed, not probed (instance regression coverage:
+# some instances answer GET /config/submissionforms/license with a 500,
+# which must not abort reading the form or creating a draft)
+# --------------------------------------------------------------------------- #
+def _definition_with_types() -> dict:
+    return {
+        "_embedded": {
+            "sections": {
+                "_embedded": {
+                    "submissionsections": [
+                        {"id": "publicationStep", "sectionType": "submission-form"},
+                        {"id": "upload", "sectionType": "upload"},
+                        {"id": "license", "sectionType": "license"},
+                        {"id": "collection", "sectionType": "collection"},
+                    ]
+                }
+            }
+        }
+    }
+
+
+def _mock_definition_with_types() -> None:
+    respx.get(f"{API}/config/submissiondefinitions/search/findByCollection").mock(
+        return_value=httpx.Response(200, json=_definition_with_types())
+    )
+
+
+@respx.mock
+async def test_get_submission_form_skips_structural_sections():
+    _mock_definition_with_types()
+    license_route = respx.get(f"{API}/config/submissionforms/license").mock(
+        return_value=httpx.Response(500, json={"message": "boom"})
+    )
+    respx.get(f"{API}/config/submissionforms/publicationStep").mock(
+        return_value=httpx.Response(200, json=FORM_PUBLICATION)
+    )
+    async with make_client() as client:
+        result = await tools.get_submission_form(client, COLLECTION)
+    assert result["collection"] == COLLECTION
+    assert "publicationStep" in result["sections"]
+    assert "dc.title" in result["required"]
+    assert not license_route.called
+
+
+@respx.mock
+async def test_create_structural_sections_never_probed():
+    respx.post(f"{API}/submission/workspaceitems").mock(
+        return_value=httpx.Response(201, json=_create_response())
+    )
+    _mock_definition_with_types()
+    license_route = respx.get(f"{API}/config/submissionforms/license").mock(
+        return_value=httpx.Response(500, json={"message": "boom"})
+    )
+    respx.get(f"{API}/config/submissionforms/publicationStep").mock(
+        return_value=httpx.Response(200, json=FORM_PUBLICATION)
+    )
+    patch = respx.patch(WS).mock(return_value=httpx.Response(200, json={"id": 1001}))
+    async with make_client() as client:
+        result = await tools.create_workspace_item(
+            client, COLLECTION, {"dc.title": ["Hello"]}, confirm=True
+        )
+    assert result["workspaceitem_id"] == WS_ID
+    assert result["routed_sections"] == {"publicationStep": ["dc.title"]}
+    assert patch.called
+    assert not license_route.called
+
+
+@respx.mock
+async def test_create_discards_draft_when_detection_fails():
+    respx.post(f"{API}/submission/workspaceitems").mock(
+        return_value=httpx.Response(201, json=_create_response())
+    )
+    _mock_definition_with_types()
+    respx.get(f"{API}/config/submissionforms/publicationStep").mock(
+        return_value=httpx.Response(500, json={"message": "boom"})
+    )
+    delete = respx.delete(WS).mock(return_value=httpx.Response(204))
+    async with make_client() as client:
+        with pytest.raises(DSpaceError) as exc_info:
+            await tools.create_workspace_item(
+                client, COLLECTION, {"dc.title": ["Hello"]}, confirm=True
+            )
+    assert delete.called
+    assert "The empty draft was discarded" in str(exc_info.value)
+
+
+@respx.mock
+async def test_create_preserves_error_status_when_detection_fails():
+    respx.post(f"{API}/submission/workspaceitems").mock(
+        return_value=httpx.Response(201, json=_create_response())
+    )
+    _mock_definition_with_types()
+    respx.get(f"{API}/config/submissionforms/publicationStep").mock(
+        return_value=httpx.Response(500, json={"message": "boom"})
+    )
+    respx.delete(WS).mock(return_value=httpx.Response(204))
+    async with make_client() as client:
+        with pytest.raises(DSpaceError) as exc_info:
+            await tools.create_workspace_item(
+                client, COLLECTION, {"dc.title": ["Hello"]}, confirm=True
+            )
+    assert exc_info.value.status == 500

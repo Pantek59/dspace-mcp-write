@@ -267,11 +267,18 @@ def _owning_collection(payload: dict, relation: str) -> str:
 # --------------------------------------------------------------------------- #
 # Submission form
 # --------------------------------------------------------------------------- #
-def _section_ids_from_definition(definition: dict) -> list[str]:
-    """Extract submission section ids from a submission definition resource."""
+def _section_info_from_definition(definition: dict) -> tuple[list[str], dict[str, str]]:
+    """Extract submission section ids and their types from a definition resource.
+
+    Returns ``(ids, types)``: ``ids`` in definition order, ``types`` mapping a
+    section id to its advertised ``sectionType`` (``submission-form``,
+    ``license``, ``upload``, ...). DSpace 7+ provides ``sectionType``; entries
+    without a usable one are listed in ``ids`` but absent from ``types``, so
+    callers probe them (unknown type = probe).
+    """
     embedded = definition.get("_embedded")
     if not isinstance(embedded, dict):
-        return []
+        return [], {}
     sections = embedded.get("sections")
     candidates: list = []
     if isinstance(sections, list):
@@ -283,7 +290,19 @@ def _section_ids_from_definition(definition: dict) -> list[str]:
                 if isinstance(value, list):
                     candidates = value
                     break
-    return [str(e["id"]) for e in candidates if isinstance(e, dict) and e.get("id")]
+    ids: list[str] = []
+    types: dict[str, str] = {}
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        section_id = entry.get("id")
+        if not section_id:
+            continue
+        ids.append(str(section_id))
+        section_type = entry.get("sectionType")
+        if isinstance(section_type, str) and section_type:
+            types[str(section_id)] = section_type
+    return ids, types
 
 
 async def _section_ids_via_throwaway(client: WriteClient, collection: str) -> list[str]:
@@ -306,8 +325,37 @@ async def _section_ids_via_throwaway(client: WriteClient, collection: str) -> li
             await _discard_quietly(client, str(ws_id))
 
 
-async def _collection_section_ids(client: WriteClient, collection: str) -> list[str]:
-    """Section ids for a collection, read-only when the instance supports it."""
+async def _definition_section_types(
+    client: WriteClient, collection: str
+) -> dict[str, str]:
+    """``sectionId -> sectionType`` for one collection, read-only.
+
+    Consults only ``/config/submissiondefinitions/search/findByCollection``.
+    Any error (endpoint absent on older versions, permissions, ...) yields
+    ``{}``, so passing the result as :func:`detect_form_sections`'
+    ``section_types`` falls back to probing exactly as before.
+    """
+    try:
+        definition = await client.get(
+            "/config/submissiondefinitions/search/findByCollection",
+            {"uuid": collection},
+        )
+    except DSpaceError:
+        return {}
+    return _section_info_from_definition(definition)[1]
+
+
+async def _collection_section_info(
+    client: WriteClient, collection: str
+) -> tuple[list[str], dict[str, str]]:
+    """Section ids and their types for a collection, read-only when possible.
+
+    Type info only comes from the submission definition; when the instance does
+    not expose that endpoint (or lists no sections), the throwaway-draft
+    fallback yields ids only (empty ``types``), so every id is probed.
+    Because that fallback writes into the collection, the write whitelist is
+    enforced by callers.
+    """
     try:
         definition = await client.get(
             "/config/submissiondefinitions/search/findByCollection",
@@ -317,9 +365,11 @@ async def _collection_section_ids(client: WriteClient, collection: str) -> list[
         # Endpoint absent on some versions -> fall back to a throwaway draft.
         if exc.status not in (400, 404, 405):
             raise
-        return await _section_ids_via_throwaway(client, collection)
-    ids = _section_ids_from_definition(definition)
-    return ids or await _section_ids_via_throwaway(client, collection)
+        return await _section_ids_via_throwaway(client, collection), {}
+    ids, types = _section_info_from_definition(definition)
+    if ids == []:
+        return await _section_ids_via_throwaway(client, collection), {}
+    return ids, types
 
 
 async def get_submission_form(client: WriteClient, collection: str) -> dict[str, Any]:
@@ -332,8 +382,10 @@ async def get_submission_form(client: WriteClient, collection: str) -> dict[str,
     """
     uuid = require_uuid(collection, "collection")
     require_collection_allowed(client.config, uuid)
-    section_ids = await _collection_section_ids(client, uuid)
-    sections = await detect_form_sections(client, section_ids)
+    section_ids, section_types = await _collection_section_info(client, uuid)
+    sections = await detect_form_sections(
+        client, section_ids, section_types=section_types
+    )
     fields = {
         section: [f["metadata"] for f in flds] for section, flds in sections.items()
     }
@@ -386,21 +438,31 @@ async def create_workspace_item(
     )
     ws_id = str(created.get("id"))
     self_href = _self_href(created)
-    section_ids = list((created.get("sections") or {}).keys())
-    sections = await detect_form_sections(client, section_ids)
-    routed, unroutable = route_metadata(metadata or {}, sections)
-
-    if unroutable:
+    # The draft exists but is still empty in this phase; any failure here
+    # discards it (a leak would leave abandoned drafts behind). The 422 branch
+    # below is the only failure that deliberately keeps the draft.
+    try:
+        section_ids = list((created.get("sections") or {}).keys())
+        section_types = await _definition_section_types(client, uuid)
+        sections = await detect_form_sections(
+            client, section_ids, section_types=section_types
+        )
+        routed, unroutable = route_metadata(metadata or {}, sections)
+        if unroutable:
+            raise DSpaceError(
+                "No submission form section accepts these metadata keys: "
+                f"{', '.join(sorted(unroutable))}."
+            )
+    except DSpaceError as exc:
         cleanup = await _discard_quietly(client, ws_id)
         tail = (
             " The empty draft was discarded."
             if cleanup is None
             else f" The empty draft {ws_id} could not be discarded ({cleanup})."
         )
-        raise DSpaceError(
-            "No submission form section accepts these metadata keys: "
-            f"{', '.join(sorted(unroutable))}." + tail
-        )
+        error = DSpaceError(f"{exc.message}{tail}")
+        error.status = exc.status
+        raise error from exc
 
     if routed:
         try:
@@ -467,7 +529,10 @@ async def update_workspace_item_metadata(
         }
 
     section_ids = list((draft.get("sections") or {}).keys())
-    sections = await detect_form_sections(client, section_ids)
+    section_types = await _definition_section_types(client, collection)
+    sections = await detect_form_sections(
+        client, section_ids, section_types=section_types
+    )
     routed, unroutable = route_metadata(metadata or {}, sections)
     if unroutable:
         raise DSpaceError(
